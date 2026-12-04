@@ -104,10 +104,19 @@ def people_from(state):
     return people
 
 
+def vless_enabled(state):
+    value = state.get("ENABLE_VLESS", "1")  # Installations predating protocol selection used both.
+    if value not in {"0", "1"}:
+        raise ValueError("ENABLE_VLESS must be 0 or 1")
+    return value == "1"
+
+
 def validate_state(state):
     people_from(state)
     awg_profile.version(state)
-    tcp = [int(state[key]) for key in ("PANEL_PORT", "VLESS_PORT", "SUB_PORT", "AGG_PORT")]
+    tcp = [int(state["AGG_PORT"])]
+    if vless_enabled(state):
+        tcp.extend(int(state[key]) for key in ("PANEL_PORT", "VLESS_PORT", "SUB_PORT"))
     if len(set(tcp)) != len(tcp) or any(not 1 <= p <= 65535 for p in tcp):
         raise ValueError("TCP ports must be distinct and between 1 and 65535")
     if int(state["AGG_PORT"]) < 1024:
@@ -116,10 +125,11 @@ def validate_state(state):
         raise ValueError("invalid AWG port")
     ipaddress.IPv4Network(state["AWG_SUBNET"] + ".0/24")
     ipaddress.IPv4Address(state["PANEL_HOST"])
-    xray_profile.donor_name(state["SNI_DONOR"])
-    xray_profile.fingerprint(state)
-    xray_profile.transport(state)
-    xray_profile.xhttp_path(state)
+    if vless_enabled(state):
+        xray_profile.donor_name(state["SNI_DONOR"])
+        xray_profile.fingerprint(state)
+        xray_profile.transport(state)
+        xray_profile.xhttp_path(state)
     return state
 
 
@@ -185,21 +195,22 @@ def verify_exports(state):
         raise ValueError("distribution map differs from saved identities")
     for person in people:
         name = person["name"]
-        page(ROOT, name, person["sub"])
-        link = urllib.parse.urlsplit(read_file(ROOT, f"dist/{name}.vless").decode().strip())
-        query = urllib.parse.parse_qs(link.query)
-        expected = {"pbk": state["REALITY_PUBLIC_KEY"], "sid": state["REALITY_SHORT_ID"],
-                    "sni": state["SNI_DONOR"], "security": "reality"}
-        if (link.username != person["uuid"] or link.hostname != state["PANEL_HOST"]
-                or link.port != int(state["VLESS_PORT"])
-                or any(query.get(k) != [v] for k, v in expected.items())):
-            raise ValueError("VLESS export differs from saved identities")
-        expected_router = xray_profile.xkeen_config(link.geturl(), state, person)
-        router = ROOT / f"dist/{name}-04_outbounds.json"
-        # Legacy installs do not have this derived artifact yet. Existing files
-        # must match before repair can publish anything or touch services.
-        if router.is_symlink() or (router.exists() and json.loads(router.read_text()) != expected_router):
-            raise ValueError("XKeen export differs from VLESS link")
+        page(ROOT, name, person["sub"], vless_enabled(state))
+        if vless_enabled(state):
+            link = urllib.parse.urlsplit(read_file(ROOT, f"dist/{name}.vless").decode().strip())
+            query = urllib.parse.parse_qs(link.query)
+            expected = {"pbk": state["REALITY_PUBLIC_KEY"], "sid": state["REALITY_SHORT_ID"],
+                        "sni": state["SNI_DONOR"], "security": "reality"}
+            if (link.username != person["uuid"] or link.hostname != state["PANEL_HOST"]
+                    or link.port != int(state["VLESS_PORT"])
+                    or any(query.get(k) != [v] for k, v in expected.items())):
+                raise ValueError("VLESS export differs from saved identities")
+            expected_router = xray_profile.xkeen_config(link.geturl(), state, person)
+            router = ROOT / f"dist/{name}-04_outbounds.json"
+            # Legacy installs do not have this derived artifact yet. Existing files
+            # must match before repair can publish anything or touch services.
+            if router.is_symlink() or (router.exists() and json.loads(router.read_text()) != expected_router):
+                raise ValueError("XKeen export differs from VLESS link")
         encoded = read_file(ROOT, f"dist/{name}.vpn").decode().strip()[6:]
         packed = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
         decoder = zlib.decompressobj()
@@ -235,6 +246,10 @@ def verify_exports(state):
 def subscription_environment(state, settings):
     """Validate the existing backend without silently changing panel settings."""
     from aggsub import subscription_host
+    env = {"AGG_PORT": state["AGG_PORT"], "AGG_CERT": str(ETC / "tls/cert.pem"),
+           "AGG_KEY": str(ETC / "tls/key.pem"), "ENABLE_VLESS": state.get("ENABLE_VLESS", "1")}
+    if not vless_enabled(state):
+        return env
     sub_port = settings.get("subPort", "2096")
     if not 1 <= int(sub_port) <= 65535:
         raise ValueError("invalid actual subscription port")
@@ -248,10 +263,8 @@ def subscription_environment(state, settings):
     cert, key = settings.get("subCertFile", ""), settings.get("subKeyFile", "")
     if bool(cert) != bool(key):
         raise ValueError("subscription TLS needs both certificate and key")
-    env = {"AGG_PORT": state["AGG_PORT"], "AGG_CERT": str(ETC / "tls/cert.pem"),
-           "AGG_KEY": str(ETC / "tls/key.pem"), "SUB_PORT": sub_port,
-           "SUB_SCHEME": "https" if cert else "http", "SUB_PATH": sub_path,
-           "SUB_HOST": subscription_host(settings.get("subDomain") or settings.get("webDomain") or state["PANEL_HOST"])}
+    env.update(SUB_PORT=sub_port, SUB_SCHEME="https" if cert else "http", SUB_PATH=sub_path,
+               SUB_HOST=subscription_host(settings.get("subDomain") or settings.get("webDomain") or state["PANEL_HOST"]))
     if cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
@@ -300,6 +313,14 @@ def wait_distribution(state, cert, timeout=12):
 def db_settings():
     with sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True) as db:
         return dict(db.execute("SELECT key,value FROM settings"))
+
+
+def tls_settings(state):
+    if vless_enabled(state):
+        return db_settings()
+    if state.get("ENABLE_LE", "1") == "1":
+        return {"webCertFile": "/root/cert/le/fullchain.pem", "webKeyFile": "/root/cert/le/private.key"}
+    return {"webCertFile": "/root/cert/panel/cert.crt", "webKeyFile": "/root/cert/panel/private.key"}
 
 
 def backup():
@@ -353,14 +374,18 @@ def publish(state):
         raise ValueError("distribution map differs from saved identities")
     # All callers (repair and AWG migration/rollback) have already backed up.
     # An older installation may never have had this derived export.
-    ensure_router_exports(state)
+    if vless_enabled(state):
+        ensure_router_exports(state)
     protected_dir(DATA)
     protected_dir(DATA / "releases")
     generation = DATA / "releases" / (str(time.time_ns()) + "-" + secrets.token_hex(3))
     protected_dir(generation)
     files = ["awg/submap.tsv", "awg/label"]
     for name in mapping.values():
-        files += [f"awg/clients/{name}.conf", f"dist/{name}.vless", f"dist/{name}.vpn", f"dist/{name}-04_outbounds.json"]
+        files += [f"awg/clients/{name}.conf", f"dist/{name}.vpn"]
+        if not vless_enabled(state):
+            continue
+        files += [f"dist/{name}.vless", f"dist/{name}-04_outbounds.json"]
         if (ROOT / f"dist/{name}-vless.png").is_file():
             files.append(f"dist/{name}-vless.png")
     try:
@@ -379,7 +404,9 @@ def publish(state):
                 path.chmod(0o640)
         from aggsub import page
         for token, name in mapping.items():
-            page(generation, name, token)  # Fail before publication on incomplete exports.
+            page(generation, name, token, vless_enabled(state))
+            if not vless_enabled(state):
+                continue
             person = next(p for p in people_from(state) if p["name"] == name)
             expected = xray_profile.xkeen_config((generation / f"dist/{name}.vless").read_text(), state, person)
             if json.loads((generation / f"dist/{name}-04_outbounds.json").read_text()) != expected:
@@ -401,7 +428,7 @@ def certificate_valid(cert, seconds=0):
     return run(["openssl", "x509", "-in", cert, "-noout", "-checkend", str(seconds)], check=False).returncode == 0
 
 
-def deploy_certificate(settings):
+def deploy_certificate(settings, panel=True):
     cert, key = settings["webCertFile"], settings["webKeyFile"]
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)  # Validate the pair before publishing either file.
@@ -430,6 +457,8 @@ def deploy_certificate(settings):
             shutil.rmtree(old)
     if run(["systemctl", "is-active", "--quiet", "aggsub"], check=False).returncode == 0:
         run(["systemctl", "reload", "aggsub"], check=False)
+    if not panel:
+        return
     # Also cover renewals triggered by a legacy acme cron job, not just our timer.
     digest = hashlib.sha256(Path(cert).read_bytes()).hexdigest()
     stamp = ETC / "panel-cert.sha256"
@@ -445,7 +474,7 @@ def install_unit(name, content):
 def repair(state):
     validate_state(state)
     verify_awg(state)
-    settings = db_settings()
+    settings = tls_settings(state)
     env = subscription_environment(state, settings)
     verify_exports(state)
     if run(["awg", "show", "awg0"], check=False).returncode == 0:
@@ -472,7 +501,7 @@ def repair(state):
     publish(state)
     if not certificate_valid(settings["webCertFile"]):
         cert_renew(state)
-    deploy_certificate(settings)
+    deploy_certificate(settings, panel=vless_enabled(state))
     atomic(ETC / "service.env", "".join(f"{k}={v}\n" for k, v in env.items()))
     install_unit("aggsub.service", """[Unit]
 Description=Bounded VPN configuration distributor
@@ -583,7 +612,7 @@ def recover():
 
 
 def cert_renew(state):
-    settings = db_settings()
+    settings = tls_settings(state)
     cert, key = settings.get("webCertFile", ""), settings.get("webKeyFile", "")
     if "/cert/le/" not in cert or not Path("/root/.acme.sh/acme.sh").is_file():
         raise ValueError("automatic renewal requires an existing acme.sh IP certificate")
@@ -593,7 +622,7 @@ def cert_renew(state):
             run(["/root/.acme.sh/acme.sh", "--install-cert", "-d",
                  str(ipaddress.IPv4Address(state["PANEL_HOST"])), "--ecc", "--fullchain-file", cert,
                  "--key-file", key, "--reloadcmd", "/usr/local/bin/vpnctl cert-deploy"])
-            deploy_certificate(settings)
+            deploy_certificate(settings, panel=vless_enabled(state))
         return
     # Inspect the actual certificate rather than trusting a stale 30-day ACME interval.
     # Pinning --days 3 also fixes the saved interval on a successful issuance.
@@ -607,7 +636,7 @@ def cert_renew(state):
     # The old hook may exist in acme.sh's domain config; replace it with hot reload.
     run(acme + ["--install-cert", "-d", ip, "--ecc", "--fullchain-file", cert,
                 "--key-file", key, "--reloadcmd", "/usr/local/bin/vpnctl cert-deploy"], timeout=60)
-    deploy_certificate(settings)
+    deploy_certificate(settings, panel=vless_enabled(state))
     print("IP certificate renewed. AWG was not restarted; panel/VLESS may reconnect briefly.")
 
 
@@ -655,7 +684,12 @@ table inet server_init {{
 def firewall_text(state, wan, ssh_ports):
     validate_state(state)
     _validate_wan(wan)
-    ports = sorted(set(int(p) for p in ssh_ports) | {80, int(state["PANEL_PORT"]), int(state["VLESS_PORT"]), int(state["AGG_PORT"])})
+    public_ports = {int(state["AGG_PORT"])}
+    if state.get("ENABLE_LE", "1") == "1":
+        public_ports.add(80)
+    if vless_enabled(state):
+        public_ports.update((int(state["PANEL_PORT"]), int(state["VLESS_PORT"])))
+    ports = sorted(set(int(p) for p in ssh_ports) | public_ports)
     if any(not 1 <= port <= 65535 for port in ports):
         raise ValueError("invalid listening port")
     smtp = 'tcp dport { 25, 465, 587 } reject with icmpx type admin-prohibited' if state.get("BLOCK_SMTP", "1") == "1" else ""
@@ -817,7 +851,10 @@ def doctor(state, pre_firewall=False):
     if (FW / "pending.json").exists():
         print("WARN firewall confirmation is pending; rules will roll back unless confirmed")
         errors += 1
-    for service in ("x-ui", "awg-quick@awg0", "aggsub", "vpn-awg-recover.timer"):
+    services = ["awg-quick@awg0", "aggsub", "vpn-awg-recover.timer"]
+    if vless_enabled(state):
+        services.append("x-ui")
+    for service in services:
         good = run(["systemctl", "is-active", "--quiet", service], check=False).returncode == 0
         print(f"{'OK' if good else 'FAIL'} service {service}")
         errors += not good
@@ -836,7 +873,7 @@ def doctor(state, pre_firewall=False):
     forwarding = run(["sysctl", "-n", "net.ipv4.ip_forward"], check=False).stdout.strip() == "1"
     print(f"{'OK' if forwarding else 'FAIL'} IPv4 forwarding")
     errors += not forwarding
-    settings = db_settings()
+    settings = tls_settings(state)
     cert = settings.get("webCertFile", "")
     good = bool(cert) and certificate_valid(cert)
     print(f"{'OK' if good else 'FAIL'} TLS certificate valid")
@@ -854,7 +891,10 @@ def doctor(state, pre_firewall=False):
         ctx.check_hostname = False
         ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
         token = people_from(state)[0]["sub"]
-        for route in ("healthz", "p/" + token, "awg/" + token, "sub/" + token, "xkeen/" + token):
+        routes = ["healthz", "p/" + token, "awg/" + token, "vpn/" + token]
+        if vless_enabled(state):
+            routes += ["sub/" + token, "xkeen/" + token]
+        for route in routes:
             url = f"https://127.0.0.1:{int(state['AGG_PORT'])}/{route}"
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
             try:
@@ -912,7 +952,6 @@ def print_handoff():
         raise ValueError("private handoff file missing")
     print("\n===== PRIVATE VPN ACCESS DETAILS =====")
     print(path.read_text().rstrip())
-    print("\nRaw client files: /root/vpn-setup/dist/<name>.vpn, <name>.vless, <name>-04_outbounds.json")
     print("Do not paste private vpn:// keys, panel password or backup archives into public chats/issues.")
 
 
@@ -975,11 +1014,11 @@ def main():
         recover()
     elif args.command == "backup":
         print(backup())
-    elif args.command == "cert-deploy":
-        deploy_certificate(db_settings())
     else:
         state = validate_state(load_env(ROOT / "secrets.env"))
-        if args.command == "repair":
+        if args.command == "cert-deploy":
+            deploy_certificate(tls_settings(state), panel=vless_enabled(state))
+        elif args.command == "repair":
             repair(state)
         elif args.command == "doctor":
             return doctor(state, args.pre_firewall)

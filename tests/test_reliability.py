@@ -211,6 +211,21 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(headers["Referrer-Policy"], "no-referrer")
         self.assertEqual(self.get("/healthz")[0], 200)
 
+    def test_amnezia_only_page_and_routes(self):
+        self.cfg.vless = False
+        (self.root / "dist/test-client.vless").unlink()
+        status, _, body = self.get(f"/p/{TOKEN}")
+        self.assertEqual(status, 200)
+        self.assertIn(b"AmneziaVPN", body)
+        for text in (b"VLESS", b"/sub/", b"/xkeen/"):
+            self.assertNotIn(text, body)
+        for route in ("awg", "vpn"):
+            self.assertEqual(self.get(f"/{route}/{TOKEN}")[0], 200)
+        with patch.object(self.cfg, "upstream") as upstream:
+            for route in ("sub", "xkeen"):
+                self.assertEqual(self.get(f"/{route}/{TOKEN}")[0], 404)
+            upstream.assert_not_called()
+
     def test_unknown_token_is_404_without_contacting_upstream(self):
         with patch.object(self.cfg, "upstream") as upstream:
             for route in ("p", "awg", "vpn", "sub"):
@@ -495,7 +510,7 @@ class CertificateTests(unittest.TestCase):
         self.assertEqual(self.calls[0][-1], "/bin/true")
         self.assertTrue(any("/usr/local/bin/vpnctl cert-deploy" in args for args in self.calls))
         self.assertFalse(any("awg-quick@awg0" in args for args in self.calls))
-        deploy.assert_called_once_with(self.settings)
+        deploy.assert_called_once_with(self.settings, panel=True)
 
     def test_self_signed_certificate_is_not_silently_replaced(self):
         self.settings["webCertFile"] = "/root/cert/panel/cert.crt"

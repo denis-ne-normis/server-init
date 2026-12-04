@@ -1,4 +1,4 @@
-"""AWG wire-profile settings, pinned to AmneziaVPN 5.0.3.0 defaults.
+"""AWG wire-profile settings, pinned to AmneziaVPN 5.1.1.10 defaults.
 
 Protocol and package versions differ. Legacy bundles without AWG_PROTOCOL are
 AWG 2.0; never upgrade them implicitly. HeaderProtectionKey is secret.
@@ -17,7 +17,7 @@ EXPORT_FIELDS = MATCH_FIELDS + ('I1', 'I2', 'I3', 'I4', 'I5', 'Jc', 'Jmin', 'Jma
 
 
 def new_profile():
-    # client/core/utils/constants/protocolConstants.h at tag 5.0.3.0.
+    # client/core/utils/constants/protocolConstants.h at tag 5.1.1.10.
     return dict(new_profile_template(), Jc=str(4 + secrets.randbelow(3)),
                 HeaderProtectionKey=base64.b64encode(secrets.token_bytes(32)).decode())
 
