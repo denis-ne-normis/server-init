@@ -37,10 +37,11 @@ def note(message):
 
 def command(args, *, input=None, env=None, check=True, timeout=600):
     result = subprocess.run([str(a) for a in args], input=input, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            capture_output=True,
                             env=env, timeout=timeout)
     with PRIVATE.open('a') as file:
         file.write(result.stdout)
+        file.write(result.stderr)
     if check and result.returncode:
         raise RuntimeError(f'{Path(str(args[0])).name} exited {result.returncode}')
     return result
@@ -177,7 +178,7 @@ def main():
     result = command(['bash', SOURCE / 'install.sh', '--resume-from-tls'], env=env, check=False)
     if result.returncode:
         # Installer stdout does not contain credentials; log remains redacted on export.
-        note('FAIL bootstrap stage: ' + result.stdout[-2000:])
+        note('FAIL bootstrap stage: ' + (result.stdout + result.stderr)[-2000:])
         raise RuntimeError('real bootstrap continuation failed')
     if snapshot() != before:
         raise RuntimeError('bootstrap changed identity bytes')
