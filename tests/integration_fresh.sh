@@ -50,7 +50,7 @@ ip link set test-host up
 ip -n outside addr add 192.0.2.2/30 dev test-client
 ip -n outside link set test-client up
 ip -n outside route add "$PUBIP/32" via 192.0.2.1
-sshdir=$(mktemp -d)
+sshdir=$(mktemp -d /run/server-init-test-ssh.XXXXXX)
 ssh-keygen -q -t ed25519 -N '' -f "$sshdir/host"
 ssh-keygen -q -t ed25519 -N '' -f "$sshdir/client"
 cat > "$sshdir/sshd.conf" <<EOF
@@ -59,15 +59,17 @@ Port 39222
 HostKey $sshdir/host
 PidFile $sshdir/sshd.pid
 AuthorizedKeysFile $sshdir/client.pub
+UsePAM yes
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 EOF
 mkdir -p /run/sshd
-/usr/sbin/sshd -f "$sshdir/sshd.conf"
+/usr/sbin/sshd -f "$sshdir/sshd.conf" -E "$sshdir/sshd.log"
 printf '[192.0.2.1]:39222 %s\n' "$(cat "$sshdir/host.pub")" > "$sshdir/known_hosts"
 ssh_client=(ip netns exec outside ssh -F /dev/null -p 39222 -i "$sshdir/client" -o BatchMode=yes
             -o "UserKnownHostsFile=$sshdir/known_hosts" -o StrictHostKeyChecking=yes root@192.0.2.1)
+if ! "${ssh_client[@]}" true; then cat "$sshdir/sshd.log"; exit 1; fi
 printf -v remote 'cd %q && env CLIENT_COUNT=3 ENABLE_LE=0 ENABLE_VLESS=%q PUBIP=%q bash install.sh' "$PWD" "$ENABLE_VLESS" "$PUBIP"
 "${ssh_client[@]}" "$remote" </dev/null
 # Handoff contains private URLs. Never print it into the Actions log.
