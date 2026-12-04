@@ -107,6 +107,7 @@ class Config:
     handshake_timeout: float = 4.0
     request_timeout: float = 10.0
     sub_host: str = ""
+    vless: bool = True
 
     def __post_init__(self):
         if not 0 <= self.port <= 65535 or not 1 <= self.sub_port <= 65535:
@@ -141,32 +142,17 @@ class Config:
             return decode_subscription(response.read(MAX_BODY + 1))
 
 
-def page(root, name, token):
-    e = html.escape
+def vless_section(root, name, token):
     vless = read_file(root, f"dist/{name}.vless").decode().strip()
-    vpn = read_file(root, f"dist/{name}.vpn").decode().strip()
-    if not vless.startswith("vless://") or not vpn.startswith("vpn://"):
-        raise ValueError("incomplete client exports")
-    label = read_file(root, "awg/label").decode().strip()
+    if not vless.startswith("vless://"):
+        raise ValueError("incomplete VLESS export")
     try:
         qr = base64.b64encode(read_file(root, f"dist/{name}-vless.png")).decode()
         qr_html = f'<img alt="VLESS QR" src="data:image/png;base64,{qr}">'
     except FileNotFoundError:
         qr_html = ""
-    return f'''<!doctype html><html lang="ru"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>VPN — {e(name)}</title><style>
-body{{font:16px system-ui;background:#10131c;color:#eee;max-width:540px;margin:24px auto;padding:16px}}
-section{{background:#1b2232;padding:20px;margin:18px 0;border-radius:16px}}
-textarea{{box-sizing:border-box;width:100%;height:90px}}img{{display:block;width:280px;max-width:100%;margin:12px auto}}
-a{{color:#a9cbff}}button{{padding:12px;margin:10px 0}}small{{color:#b0b9cc}}
-</style><h1>VPN — {e(name)}</h1><small>Сервер {e(label)}. Ссылка содержит личные ключи: не пересылай её другим.</small>
-<section><h2>AmneziaVPN</h2><p>Скопируй ключ → «+» → вставь ключ в приложение.</p>
-<textarea id="a" readonly>{e(vpn)}</textarea><button onclick="copyKey('a',this)">Скопировать ключ</button>
-<p><a href="/awg/{token}" download>Скачать конфигурацию .conf</a> · <a href="/vpn/{token}" download>Скачать ключ .vpn</a></p>
-<a href="https://amnezia.org/downloads" rel="noreferrer">Скачать AmneziaVPN</a></section>
-<section><h2>VLESS Reality / роутер</h2><p>Импортируй ссылку или QR в совместимый клиент.</p>{qr_html}
-<textarea id="v" readonly>{e(vless)}</textarea><button onclick="copyKey('v',this)">Скопировать VLESS</button>
+    return f'''<section><h2>VLESS Reality / роутер</h2><p>Импортируй ссылку или QR в совместимый клиент.</p>{qr_html}
+<textarea id="v" readonly>{html.escape(vless)}</textarea><button onclick="copyKey('v',this)">Скопировать VLESS</button>
 <p><a href="/sub/{token}">Адрес подписки</a> · <a href="https://hiddify.com/" rel="noreferrer">Hiddify</a></p></section>
 <section><h2>Keenetic / XKeen / Xray</h2>
 <p><a href="/xkeen/{token}" download="04_outbounds.json">Скачать 04_outbounds.json для роутера</a></p>
@@ -179,6 +165,28 @@ XKeen и Xray уже должны быть установлены. Теги: <co
 <p>Выполняй перезапуск только после успешной проверки. Старый JSON держи вне каталога configs.
 Для новых серверов используй актуальный Xray на роутере: старое ядро может прочитать JSON, но не установить REALITY-соединение.</p>
 </section>
+'''
+
+
+def page(root, name, token, vless=True):
+    e = html.escape
+    vpn = read_file(root, f"dist/{name}.vpn").decode().strip()
+    if not vpn.startswith("vpn://"):
+        raise ValueError("incomplete Amnezia export")
+    label = read_file(root, "awg/label").decode().strip()
+    return f'''<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VPN — {e(name)}</title><style>
+body{{font:16px system-ui;background:#10131c;color:#eee;max-width:540px;margin:24px auto;padding:16px}}
+section{{background:#1b2232;padding:20px;margin:18px 0;border-radius:16px}}
+textarea{{box-sizing:border-box;width:100%;height:90px}}img{{display:block;width:280px;max-width:100%;margin:12px auto}}
+a{{color:#a9cbff}}button{{padding:12px;margin:10px 0}}small{{color:#b0b9cc}}
+</style><h1>VPN — {e(name)}</h1><small>Сервер {e(label)}. Ссылка содержит личные ключи: не пересылай её другим.</small>
+<section><h2>AmneziaVPN</h2><p>Скопируй ключ → «+» → вставь ключ в приложение.</p>
+<textarea id="a" readonly>{e(vpn)}</textarea><button onclick="copyKey('a',this)">Скопировать ключ</button>
+<p><a href="/awg/{token}" download>Скачать конфигурацию .conf</a> · <a href="/vpn/{token}" download>Скачать ключ .vpn</a></p>
+<a href="https://amnezia.org/downloads" rel="noreferrer">Скачать AmneziaVPN</a></section>
+{vless_section(root, name, token) if vless else ""}
 <script>async function copyKey(id,b){{try{{await navigator.clipboard.writeText(document.getElementById(id).value);b.textContent='Скопировано ✓'}}catch(e){{b.textContent='Выдели и скопируй текст вручную'}}}}</script></html>'''.encode()
 
 
@@ -216,6 +224,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if len(parts) != 3 or parts[1] not in {"p", "awg", "vpn", "sub", "xkeen"} or not TOKEN.fullmatch(parts[2]):
             self.send(404)
             return
+        if not cfg.vless and parts[1] in {"sub", "xkeen"}:
+            self.send(404)
+            return
         try:
             # Resolve one generation once, so an atomic publish cannot mix identities/files.
             root = cfg.root.resolve()
@@ -224,7 +235,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send(404)
                 return
             if parts[1] == "p":
-                self.send(200, page(root, name, parts[2]), "text/html; charset=utf-8")
+                self.send(200, page(root, name, parts[2], cfg.vless), "text/html; charset=utf-8")
             elif parts[1] == "sub":
                 self.send(200, cfg.upstream(parts[2]))
             elif parts[1] == "xkeen":
@@ -318,7 +329,7 @@ def main():
                  sub_port=int(os.getenv("SUB_PORT", "2096")),
                  sub_scheme=os.getenv("SUB_SCHEME", "http"),
                  sub_path=os.getenv("SUB_PATH", "/sub/"), sub_ca=os.getenv("SUB_CA", ""),
-                 sub_host=os.getenv("SUB_HOST", ""))
+                 sub_host=os.getenv("SUB_HOST", ""), vless=os.getenv("ENABLE_VLESS", "1") == "1")
     with Server(cfg) as server:
         signal.signal(signal.SIGHUP, lambda *_: server.reload_requested.set())
         LOG.info("config distributor listening on port %d", cfg.port)

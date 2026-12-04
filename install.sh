@@ -32,34 +32,57 @@ elif [[ -e "$WORKDIR/state.json" || -e "$WORKDIR/secrets.env" || -e /etc/amnezia
 fi
 [[ ! -d /etc/pve ]] || fail 'Do not run on a Proxmox host.'
 for service in docker podman kubelet nginx apache2; do
-  if systemctl is-active --quiet "$service"; then fail "Existing service $service: use a separate, clean VPN VM."; fi
+  if systemctl is-active --quiet "$service"; then fail "Работает $service. Для подготовки выделенного VPS посмотрите план: sudo python3 $HERE/prepare_host.py"; fi
 done
 # shellcheck source=/dev/null
 . /etc/os-release
 [[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" =~ ^(22\.04|24\.04)$ ]] || fail 'New installation currently supports Ubuntu 22.04/24.04 only; no Ubuntu PPA is injected into Debian.'
 [[ $(uname -m) == x86_64 ]] || fail 'New installation currently supports amd64 only.'
 [[ -n "${SSH_CONNECTION:-}" || "${APPLY_FIREWALL:-1}" == 0 ]] || fail 'Install over SSH, or explicitly set APPLY_FIREWALL=0 for an isolated test VM.'
-if command -v nft >/dev/null && [[ -n "$(nft list ruleset)" ]]; then fail 'Existing nftables rules detected. Do not overwrite another firewall.'; fi
+if command -v nft >/dev/null; then
+  rules=$(nft list ruleset) || fail 'Не удалось проверить nftables.'
+  [[ -z "$rules" ]] || fail "Есть правила nftables. Посмотрите план подготовки VPS: sudo python3 $HERE/prepare_host.py"
+fi
 [[ -e "$LOG" ]] || touch "$LOG"
 chmod 600 "$LOG"
 trap 'printf "ERROR: installation stopped at line %s. Log: %s. Existing identity state is retained; do not delete it to retry.\n" "$LINENO" "$LOG" >&2' ERR
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
 export SRV_LABEL="${SRV_LABEL:-S1}"
-XUI_VERSION="${XUI_VERSION:-v3.11.0}"
-[[ "$XUI_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Specify a release tag for XUI_VERSION; floating latest is not supported.'
-XRAY_VERSION="${XRAY_VERSION:-v26.11.9}"
-if [[ "$XRAY_VERSION" == v26.11.9 ]]; then
-  XRAY_SHA256="${XRAY_SHA256:-b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82}"
+if [[ "$RESUME_FROM_TLS" == 1 ]]; then
+  export ENABLE_VLESS=1  # Legacy saved state used both protocols.
+  python3 "$HERE/bootstrap_tls.py" safe-env > "$WORKDIR/.resume-safe.env"
+  # shellcheck source=/dev/null
+  . "$WORKDIR/.resume-safe.env"
+  rm -f "$WORKDIR/.resume-safe.env"
+else
+  if [[ "$RESUME_BEFORE_IDENTITIES" == 1 ]]; then
+    [[ "${ENABLE_VLESS:-1}" == 1 ]] || fail 'Panel bootstrap recovery requires ENABLE_VLESS=1.'
+    export ENABLE_VLESS=1
+  fi
+  INSTALL_SELECTION=$(python3 "$HERE/provision.py" --select-install) || fail 'Проверьте выбор протоколов и список клиентов.'
+  eval "$INSTALL_SELECTION"
 fi
-[[ "$XRAY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "${XRAY_SHA256:-}" =~ ^[a-f0-9]{64}$ ]] || fail 'Custom XRAY_VERSION requires its verified Linux-64 archive XRAY_SHA256.'
+if [[ "$ENABLE_VLESS" == 1 && "$RESUME_BEFORE_IDENTITIES" == 0 ]]; then
+  XUI_VERSION="${XUI_VERSION:-v3.11.0}"
+  [[ "$XUI_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Specify a release tag for XUI_VERSION; floating latest is not supported.'
+  XRAY_VERSION="${XRAY_VERSION:-v26.11.9}"
+  if [[ "$XRAY_VERSION" == v26.11.9 ]]; then
+    XRAY_SHA256="${XRAY_SHA256:-b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82}"
+  fi
+  [[ "$XRAY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "${XRAY_SHA256:-}" =~ ^[a-f0-9]{64}$ ]] || fail 'Custom XRAY_VERSION requires its verified Linux-64 archive XRAY_SHA256.'
+fi
 if [[ "$RESUME_BEFORE_IDENTITIES" == 0 ]]; then
   step 'Install dependencies (no full apt upgrade or automatic reboot)'
   apt-get update >>"$LOG" 2>&1
-  apt-get install -y python3 curl jq qrencode openssl ca-certificates nftables socat sqlite3 software-properties-common >>"$LOG" 2>&1
-  step 'Choose and verify REALITY target, port and fingerprint'
-  REALITY_SELECTION=$(python3 "$HERE/reality_setup.py") || fail 'REALITY preflight failed; no VPN identities generated. Set another SNI_DONOR or VLESS_PORT and retry.'
-  # Only validated, shell-quoted public values from our own helper.
-  eval "$REALITY_SELECTION"
+  packages=(python3 curl openssl ca-certificates nftables socat software-properties-common)
+  if [[ "$ENABLE_VLESS" == 1 ]]; then packages+=(jq qrencode sqlite3); fi
+  apt-get install -y "${packages[@]}" >>"$LOG" 2>&1
+  if [[ "$ENABLE_VLESS" == 1 ]]; then
+    step 'Choose and verify REALITY target, port and fingerprint'
+    REALITY_SELECTION=$(python3 "$HERE/reality_setup.py") || fail 'REALITY preflight failed; no VPN identities generated. Set another SNI_DONOR or VLESS_PORT and retry.'
+    # Only validated, shell-quoted public values from our own helper.
+    eval "$REALITY_SELECTION"
+  fi
   step 'Install AmneziaWG for the running kernel'
   add-apt-repository -y ppa:amnezia/ppa >>"$LOG" 2>&1
   apt-get update >>"$LOG" 2>&1
@@ -74,19 +97,20 @@ if [[ "$RESUME_BEFORE_IDENTITIES" == 0 ]]; then
   command -v awg-quick >/dev/null
   mkdir -p "$WORKDIR"
   chmod 700 "$WORKDIR"
-  step "Install pinned 3x-ui $XUI_VERSION"
-  curl -fLSs --connect-timeout 10 --max-time 120 --retry 2 "https://raw.githubusercontent.com/mhsanaei/3x-ui/$XUI_VERSION/install.sh" -o "$WORKDIR/xui-installer.sh"
-  bash -n "$WORKDIR/xui-installer.sh"
-  XUI_NONINTERACTIVE=1 XUI_SSL_MODE=none XUI_ENABLE_FAIL2BAN=false bash "$WORKDIR/xui-installer.sh" "$XUI_VERSION" </dev/null >>"$LOG" 2>&1
-  [[ -x /usr/local/x-ui/x-ui ]] || fail '3x-ui binary missing.'
-  step "Install pinned Xray $XRAY_VERSION (SHA256 verified)"
-  XRAY_ARCHIVE=$(mktemp /tmp/server-init-xray.XXXXXX.zip)
-  export XRAY_ARCHIVE
-  trap 'rm -f -- "$XRAY_ARCHIVE"' EXIT
-  curl -fLSs --connect-timeout 10 --max-time 120 --retry 2 "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/Xray-linux-64.zip" -o "$XRAY_ARCHIVE"
-  printf '%s  %s\n' "$XRAY_SHA256" "$XRAY_ARCHIVE" | sha256sum --check >>"$LOG" 2>&1
-  systemctl stop x-ui
-  python3 - <<'PYXRAY'
+  if [[ "$ENABLE_VLESS" == 1 ]]; then
+    step "Install pinned 3x-ui $XUI_VERSION"
+    curl -fLSs --connect-timeout 10 --max-time 120 --retry 2 "https://raw.githubusercontent.com/mhsanaei/3x-ui/$XUI_VERSION/install.sh" -o "$WORKDIR/xui-installer.sh"
+    bash -n "$WORKDIR/xui-installer.sh"
+    XUI_NONINTERACTIVE=1 XUI_SSL_MODE=none XUI_ENABLE_FAIL2BAN=false bash "$WORKDIR/xui-installer.sh" "$XUI_VERSION" </dev/null >>"$LOG" 2>&1
+    [[ -x /usr/local/x-ui/x-ui ]] || fail '3x-ui binary missing.'
+    step "Install pinned Xray $XRAY_VERSION (SHA256 verified)"
+    XRAY_ARCHIVE=$(mktemp /tmp/server-init-xray.XXXXXX.zip)
+    export XRAY_ARCHIVE
+    trap 'rm -f -- "$XRAY_ARCHIVE"' EXIT
+    curl -fLSs --connect-timeout 10 --max-time 120 --retry 2 "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/Xray-linux-64.zip" -o "$XRAY_ARCHIVE"
+    printf '%s  %s\n' "$XRAY_SHA256" "$XRAY_ARCHIVE" | sha256sum --check >>"$LOG" 2>&1
+    systemctl stop x-ui
+    python3 - <<'PYXRAY'
 from pathlib import Path
 import os, subprocess, tempfile, zipfile
 binaries = list(Path('/usr/local/x-ui/bin').glob('xray-linux-*'))
@@ -104,22 +128,21 @@ try:
 finally:
     Path(temporary).unlink(missing_ok=True)
 PYXRAY
-  rm -f "$XRAY_ARCHIVE"
+    rm -f "$XRAY_ARCHIVE"
+  fi
 else
   step 'Continue saved bootstrap (packages and 3x-ui are NOT reinstalled)'
-  for tool in awg awg-quick curl jq qrencode openssl nft socat sqlite3; do
+  required=(awg awg-quick curl openssl nft socat)
+  if [[ "$ENABLE_VLESS" == 1 ]]; then required+=(jq qrencode sqlite3); fi
+  for tool in "${required[@]}"; do
     command -v "$tool" >/dev/null || fail "Missing dependency $tool; bootstrap cannot continue."
   done
-  if [[ "$RESUME_FROM_TLS" == 0 ]]; then
+  if [[ "$RESUME_FROM_TLS" == 0 && "$ENABLE_VLESS" == 1 ]]; then
     REALITY_SELECTION=$(python3 "$HERE/reality_setup.py") || fail 'REALITY preflight failed.'
     eval "$REALITY_SELECTION"
   fi
 fi
 if [[ "$RESUME_FROM_TLS" == 1 ]]; then
-  python3 "$HERE/bootstrap_tls.py" safe-env > "$WORKDIR/.resume-safe.env"
-  # shellcheck source=/dev/null
-  . "$WORKDIR/.resume-safe.env"
-  rm -f "$WORKDIR/.resume-safe.env"
   PYTHONPATH="$HERE" python3 -c 'import vpnctl; print("Private bootstrap backup:", vpnctl.backup())' || fail 'Backup failed.'
 else
   export PUBIP="${PUBIP:-$(curl -fsS4 --connect-timeout 10 --max-time 20 https://api.ipify.org)}"
@@ -158,11 +181,12 @@ else
   printf 'WARN: explicitly selected self-signed TLS; browsers will not trust it.\n'
 fi
 openssl x509 -in "$PANEL_CERT" -noout -checkend 0 >/dev/null
-step 'Configure panel and loopback-only subscriptions'
-XUIBIN=/usr/local/x-ui/x-ui
-"$XUIBIN" setting -username "$PANEL_USER" -password "$PANEL_PASS" -port "$PANEL_PORT" -webBasePath "$PANEL_PATH_RAW" >>"$LOG" 2>&1
-systemctl stop x-ui
-PANEL_CERT="$PANEL_CERT" PANEL_KEY="$PANEL_KEY" SUB_PORT="$SUB_PORT" python3 - <<'PY'
+if [[ "$ENABLE_VLESS" == 1 ]]; then
+  step 'Configure panel and loopback-only subscriptions'
+  XUIBIN=/usr/local/x-ui/x-ui
+  "$XUIBIN" setting -username "$PANEL_USER" -password "$PANEL_PASS" -port "$PANEL_PORT" -webBasePath "$PANEL_PATH_RAW" >>"$LOG" 2>&1
+  systemctl stop x-ui
+  PANEL_CERT="$PANEL_CERT" PANEL_KEY="$PANEL_KEY" SUB_PORT="$SUB_PORT" python3 - <<'PY'
 import os, sqlite3
 values = {"webCertFile":os.environ["PANEL_CERT"], "webKeyFile":os.environ["PANEL_KEY"],
           "subEnable":"true", "subListen":"127.0.0.1", "subPort":os.environ["SUB_PORT"],
@@ -172,22 +196,23 @@ with sqlite3.connect('/etc/x-ui/x-ui.db') as db:
         db.execute('DELETE FROM settings WHERE key=?', (key,))
         db.execute('INSERT INTO settings (key,value) VALUES (?,?)', (key,value))
 PY
-systemctl enable --now x-ui >>"$LOG" 2>&1
-BASE="https://127.0.0.1:${PANEL_PORT}${PANEL_PATH%/}"
-ready=0
-for _ in {1..30}; do
-  if curl -fksS --max-time 2 "$BASE/" >/dev/null 2>&1; then ready=1; break; fi
-  sleep 1
-done
-[[ "$ready" == 1 ]] || fail 'Panel did not become ready.'
-CK="$WORKDIR/.cookies"
-touch "$CK"; chmod 600 "$CK"
-csrf=$(curl -fksS --max-time 10 -c "$CK" "$BASE/csrf-token" | jq -er '.obj')
-jq -n --arg u "$PANEL_USER" --arg p "$PANEL_PASS" '{username:$u,password:$p}' |
-  curl -fksS --max-time 15 -b "$CK" -c "$CK" -X POST "$BASE/login" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' --data-binary @- | jq -e '.success==true' >/dev/null
-csrf=$(curl -fksS --max-time 10 -b "$CK" "$BASE/csrf-token" | jq -er '.obj')
-curl -fksS --max-time 15 -b "$CK" -X POST "$BASE/panel/api/inbounds/add" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' --data-binary "@$WORKDIR/inbound.json" | jq -e '.success==true' >/dev/null
-rm -f "$CK" "$WORKDIR/inbound.json"
+  systemctl enable --now x-ui >>"$LOG" 2>&1
+  BASE="https://127.0.0.1:${PANEL_PORT}${PANEL_PATH%/}"
+  ready=0
+  for _ in {1..30}; do
+    if curl -fksS --max-time 2 "$BASE/" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 1
+  done
+  [[ "$ready" == 1 ]] || fail 'Panel did not become ready.'
+  CK="$WORKDIR/.cookies"
+  touch "$CK"; chmod 600 "$CK"
+  csrf=$(curl -fksS --max-time 10 -c "$CK" "$BASE/csrf-token" | jq -er '.obj')
+  jq -n --arg u "$PANEL_USER" --arg p "$PANEL_PASS" '{username:$u,password:$p}' |
+    curl -fksS --max-time 15 -b "$CK" -c "$CK" -X POST "$BASE/login" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' --data-binary @- | jq -e '.success==true' >/dev/null
+  csrf=$(curl -fksS --max-time 10 -b "$CK" "$BASE/csrf-token" | jq -er '.obj')
+  curl -fksS --max-time 15 -b "$CK" -X POST "$BASE/panel/api/inbounds/add" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' --data-binary "@$WORKDIR/inbound.json" | jq -e '.success==true' >/dev/null
+  rm -f "$CK" "$WORKDIR/inbound.json"
+fi
 step 'Install hardened distributor and systemd-managed AWG'
 # vpnctl takes the same lock; all identity/config writes above are now complete.
 flock -u 9
@@ -199,8 +224,9 @@ vpnctl firewall-base
 step 'Local health checks'
 sleep 2
 vpnctl doctor --pre-firewall
-step 'VLESS traffic probe (does NOT test an ISP/mobile route)'
-python3 - <<'PY'
+if [[ "$ENABLE_VLESS" == 1 ]]; then
+  step 'VLESS traffic probe (does NOT test an ISP/mobile route)'
+  python3 - <<'PY'
 import json, socket
 from pathlib import Path
 from sys import path
@@ -229,17 +255,27 @@ finally:
     probe.unlink(missing_ok=True)
 print('OK VLESS local traffic probe')
 PY
+fi
 step 'Save handoff (private keys and logins are not printed into CI/public logs)'
 python3 - <<'PY'
 import json,sys
 sys.path.insert(0,'/usr/local/lib/server-init')
-from vpnctl import ROOT,load_env,atomic
+from vpnctl import ROOT,load_env,atomic,vless_enabled
 s=load_env(ROOT/'secrets.env')
 people=json.loads(s['CLIENTS_JSON'])
-text=f"# VPN handoff\nPanel: https://{s['PANEL_HOST']}:{s['PANEL_PORT']}{s['PANEL_PATH']}\nLogin: {s['PANEL_USER']}\nPassword: {s['PANEL_PASS']}\n\nPersonal pages:\n"
-text+=''.join(f"{p['name']}: https://{s['PANEL_HOST']}:{s['AGG_PORT']}/p/{p['sub']}\n" for p in people)
-text+="\nRaw files on server:\n"
-text+=''.join(f"{p['name']}: /root/vpn-setup/dist/{p['name']}.vpn ; /root/vpn-setup/dist/{p['name']}.vless ; /root/vpn-setup/dist/{p['name']}-04_outbounds.json\n" for p in people)
+text = "# VPN handoff\n"
+if vless_enabled(s):
+    text += f"Panel: https://{s['PANEL_HOST']}:{s['PANEL_PORT']}{s['PANEL_PATH']}\nLogin: {s['PANEL_USER']}\nPassword: {s['PANEL_PASS']}\n"
+text += "\nPersonal pages:\n"
+for p in people:
+    text += f"{p['name']}: https://{s['PANEL_HOST']}:{s['AGG_PORT']}/p/{p['sub']}\n"
+text += "\nRaw files on server:\n"
+for p in people:
+    name = p['name']
+    files = [ROOT / f"awg/clients/{name}.conf", ROOT / f"dist/{name}.vpn"]
+    if vless_enabled(s):
+        files += [ROOT / f"dist/{name}.vless", ROOT / f"dist/{name}-04_outbounds.json"]
+    text += f"{name}: " + ", ".join(map(str, files)) + "\n"
 atomic('/root/vpn-handoff.md',text)
 PY
 if [[ -t 1 ]]; then
@@ -261,7 +297,7 @@ To make the inbound DROP firewall persistent:
        vpnctl finish
 
 If you miss the 180-second confirmation window, only hardening rolls back.
-AWG/VLESS and the persistent NAT baseline keep working.
+AWG and the persistent NAT baseline keep working.
 Private access details: /root/vpn-handoff.md
 EOF
 else

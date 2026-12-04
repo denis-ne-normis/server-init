@@ -117,6 +117,17 @@ class ResumeTLS(unittest.TestCase):
         after = {str(p): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
         self.assertEqual(before, after)
 
+    def test_awg_only_resume_without_panel_database(self):
+        self.bundle["settings"]["ENABLE_VLESS"] = "0"
+        shutil.rmtree(self.exports)
+        provision.render(self.bundle, self.exports, self.conf, qr=False)
+        (self.exports / "state.json").write_text(json.dumps(self.bundle))
+        with self.assertRaisesRegex(ValueError, "unexpected panel"):
+            self.check()
+        self.db.unlink()
+        self.assertEqual(self.check(), self.bundle["settings"])
+        self.assertFalse(self.db.exists())
+
     def test_any_inbound_blocks_resume(self):
         with sqlite3.connect(self.db) as db:
             db.execute('INSERT INTO inbounds VALUES (1)')

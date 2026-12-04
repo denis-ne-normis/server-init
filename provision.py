@@ -19,7 +19,7 @@ import sys
 import uuid
 import zlib
 
-from vpnctl import ROOT, AWG_CONF, atomic, run, validate_state, NAME
+from vpnctl import ROOT, AWG_CONF, atomic, run, validate_state, vless_enabled, people_from, NAME
 import awg_profile
 import xray_profile
 
@@ -90,33 +90,79 @@ def check_resume_before_identities(root=None, awg_conf=None, database=None, xui=
         raise ValueError("live AWG interface exists: resume refused")
 
 
-def new_state(env, xray):
-    result = run([xray, "x25519"])
-    private, public = parse_x25519(result.stdout, result.stderr)
+DEFAULT_CLIENTS = "denis vlad liza parents router svyat sveta ruslan".split()
+
+
+def client_names(count):
+    if not re.fullmatch(r"[0-9]{1,3}", count) or not 1 <= int(count) <= 253:
+        raise ValueError("Введите количество от 1 до 253.")
+    return DEFAULT_CLIENTS[:int(count)] + [f"client{i}" for i in range(len(DEFAULT_CLIENTS) + 1, int(count) + 1)]
+
+
+def prompt_choice(message, validate, default):
+    while True:
+        print(message, end=" ", file=sys.stderr, flush=True)
+        answer = input().strip() or default
+        try:
+            return validate(answer)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+
+
+def select_install(env, interactive):
+    mode = env.get("ENABLE_VLESS")
+    if mode is None and interactive:
+        def choice(answer):
+            if answer not in {"1", "2"}:
+                raise ValueError("Введите 1 или 2.")
+            return "0" if answer == "1" else "1"
+        mode = prompt_choice("Что установить? 1 — только AmneziaWG, 2 — AmneziaWG и VLESS [1]:", choice, "1")
+    mode = "1" if mode is None else mode  # Existing unattended installations used both.
+    vless_enabled({"ENABLE_VLESS": mode})
+    names = DEFAULT_CLIENTS
+    if env.get("CLIENTS_JSON"):
+        names = [p["name"] for p in people_from(env)]
+    elif "CLIENTS" in env:
+        names = env["CLIENTS"].split()
+        if not 1 <= len(names) <= 253 or len(set(names)) != len(names) or not all(NAME.fullmatch(n) for n in names):
+            raise ValueError("CLIENTS must contain 1..253 unique valid client names")
+    elif "CLIENT_COUNT" in env:
+        names = client_names(env["CLIENT_COUNT"])
+    elif interactive:
+        names = prompt_choice(f"Сколько клиентских профилей создать? [8: {' '.join(DEFAULT_CLIENTS)}]",
+                              client_names, str(len(DEFAULT_CLIENTS)))
+    print(f"AmneziaWG{' + VLESS' if mode == '1' else ''}. Профилей: {len(names)} ({' '.join(names)})", file=sys.stderr)
+    return f"export ENABLE_VLESS={mode} CLIENTS={shlex.quote(' '.join(names))}"
+
+
+def new_state(env, xray=None):
     supplied = env.get("CLIENTS_JSON", "")
     if supplied:
         people = json.loads(supplied)
     else:
-        names = env.get("CLIENTS", "denis vlad liza parents router svyat sveta ruslan").split()
+        names = env["CLIENTS"].split() if "CLIENTS" in env else DEFAULT_CLIENTS
         people = [{"name": n, "uuid": str(uuid.uuid4()), "sub": secrets.token_urlsafe(18)} for n in names]
-    # Deliberately discard unexpected extra fields from cross-server CLIENTS_JSON.
     people = [{k: p[k] for k in ("name", "uuid", "sub")} for p in people]
-    state = {"PANEL_PORT": env.get("PANEL_PORT", str(20000 + secrets.randbelow(40000))),
-             "PANEL_USER": "admin_" + secrets.token_hex(4), "PANEL_PASS": secrets.token_urlsafe(32),
-             "PANEL_PATH_RAW": secrets.token_hex(12), "SNI_DONOR": env.get("SNI_DONOR", "www.nvidia.com"),
-             "VLESS_PORT": env.get("VLESS_PORT", "443"), "AWG_PORT": env.get("AWG_PORT", "39743"),
-             "AWG_SUBNET": env.get("AWG_SUBNET", "10.9.7"), "SUB_PORT": env.get("SUB_PORT", "2096"),
+    state = {"ENABLE_VLESS": env.get("ENABLE_VLESS", "1"), "ENABLE_LE": env.get("ENABLE_LE", "1"),
+             "AWG_PORT": env.get("AWG_PORT", "39743"), "AWG_SUBNET": env.get("AWG_SUBNET", "10.9.7"),
              "AGG_PORT": env.get("AGG_PORT", "2087"), "SRV_LABEL": env.get("SRV_LABEL", "S1"),
              "PANEL_HOST": env["PUBIP"], "BLOCK_SMTP": env.get("BLOCK_SMTP", "1"),
              "AWG_MTU": env.get("AWG_MTU", "1280" if env.get("AWG_PROTOCOL", "3.1") == "3.1" else "1376"),
-             "REALITY_PRIVATE_KEY": private, "REALITY_PUBLIC_KEY": public,
-             "REALITY_SHORT_ID": secrets.token_hex(8), "REALITY_FINGERPRINT": env.get("REALITY_FINGERPRINT", "chrome"),
-             "VLESS_TRANSPORT": env.get("VLESS_TRANSPORT", "tcp"), "XHTTP_PATH": env.get("XHTTP_PATH", "/" + secrets.token_hex(16)),
              "CLIENTS_JSON": json.dumps(people, separators=(",", ":"))}
+    if vless_enabled(state):
+        result = run([xray, "x25519"])
+        private, public = parse_x25519(result.stdout, result.stderr)
+        state.update(PANEL_PORT=env.get("PANEL_PORT", str(20000 + secrets.randbelow(40000))),
+                     PANEL_USER="admin_" + secrets.token_hex(4), PANEL_PASS=secrets.token_urlsafe(32),
+                     PANEL_PATH_RAW=secrets.token_hex(12), SNI_DONOR=env.get("SNI_DONOR", "www.nvidia.com"),
+                     VLESS_PORT=env.get("VLESS_PORT", "443"), SUB_PORT=env.get("SUB_PORT", "2096"),
+                     REALITY_PRIVATE_KEY=private, REALITY_PUBLIC_KEY=public, REALITY_SHORT_ID=secrets.token_hex(8),
+                     REALITY_FINGERPRINT=env.get("REALITY_FINGERPRINT", "chrome"),
+                     VLESS_TRANSPORT=env.get("VLESS_TRANSPORT", "tcp"), XHTTP_PATH=env.get("XHTTP_PATH", "/" + secrets.token_hex(16)))
+        state["PANEL_PATH"] = "/" + state["PANEL_PATH_RAW"] + "/"
     state["AWG_PROTOCOL"] = env.get("AWG_PROTOCOL", "3.1")
     if awg_profile.version(state) == "3.1":
         state["AWG_PARAMETERS"] = json.dumps(awg_profile.new_profile(), sort_keys=True)
-    state["PANEL_PATH"] = "/" + state["PANEL_PATH_RAW"] + "/"
     validate_state(state)
     if not NAME.fullmatch(state["SRV_LABEL"]) or not 1280 <= int(state["AWG_MTU"]) <= 1420:
         raise ValueError("invalid server label or AWG MTU (1280..1420)")
@@ -164,16 +210,19 @@ def render(bundle, root=ROOT, awg_conf=AWG_CONF, qr=True):
                   f"AllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {state['PANEL_HOST']}:{state['AWG_PORT']}\nPersistentKeepalive = {awg_profile.keepalive(state)}\n")
         name = client["name"]
         atomic(root / f"awg/clients/{name}.conf", config)
-        link = xray_profile.share_link(state, client)
-        atomic(root / f"dist/{name}.vless", link)
-        atomic(root / f"dist/{name}-04_outbounds.json", json.dumps(xray_profile.xkeen_config(link, state, client), indent=2) + "\n")
         atomic(root / f"dist/{name}.vpn", amnezia_key(state, client, config, bundle["server_public"]))
-        if qr:
-            run(["qrencode", "-s", "8", "-m", "2", "-o", root / f"dist/{name}-vless.png"], data=link)
+        if vless_enabled(state):
+            link = xray_profile.share_link(state, client)
+            atomic(root / f"dist/{name}.vless", link)
+            atomic(root / f"dist/{name}-04_outbounds.json", json.dumps(xray_profile.xkeen_config(link, state, client), indent=2) + "\n")
+            if qr:
+                run(["qrencode", "-s", "8", "-m", "2", "-o", root / f"dist/{name}-vless.png"], data=link)
     atomic(awg_conf, server)
     atomic(root / "awg/submap.tsv", "".join(f"{p['sub']}\t{p['name']}\n" for p in bundle["clients"]))
     atomic(root / "awg/label", state["SRV_LABEL"])
     atomic(root / "secrets.env", "".join(f"{k}={shlex.quote(v)}\n" for k, v in state.items()))
+    if not vless_enabled(state):
+        return
     clients = [{"id": p["uuid"], "flow": xray_profile.flow(state), "email": p["name"], "limitIp": 0,
                 "totalGB": 0, "expiryTime": 0, "enable": True, "tgId": "", "subId": p["sub"], "comment": "", "reset": 0}
                for p in bundle["clients"]]
@@ -197,7 +246,11 @@ def render(bundle, root=ROOT, awg_conf=AWG_CONF, qr=True):
 def main(argv=()):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-resume-before-identities", action="store_true")
+    parser.add_argument("--select-install", action="store_true")
     args = parser.parse_args(argv)
+    if args.select_install:
+        print(select_install(os.environ, sys.stdin.isatty()))
+        return
     os.umask(0o077)
     if os.geteuid() != 0:
         raise ValueError("root required")
@@ -207,10 +260,13 @@ def main(argv=()):
         return
     if (ROOT / "state.json").exists() or (ROOT / "secrets.env").exists() or AWG_CONF.exists():
         raise ValueError("existing identities detected; use repair, never regenerate keys implicitly")
-    matches = list(Path("/usr/local/x-ui/bin").glob("xray-linux-*"))
-    if len(matches) != 1:
-        raise ValueError("expected exactly one Xray binary")
-    bundle = new_state(os.environ, matches[0])
+    xray = None
+    if vless_enabled(os.environ):
+        matches = list(Path("/usr/local/x-ui/bin").glob("xray-linux-*"))
+        if len(matches) != 1:
+            raise ValueError("expected exactly one Xray binary")
+        xray = matches[0]
+    bundle = new_state(os.environ, xray)
     ROOT.mkdir(mode=0o700, exist_ok=True)
     # Recovery source is committed before changing any live configuration.
     atomic(ROOT / "state.json", json.dumps(bundle, indent=2))

@@ -1,6 +1,10 @@
 # Переход существующего server-init на AmneziaWG 3.1
 
-Проверенные источники на 25.09.2026: AmneziaVPN 5.0.3.0, AWG 3.1.
+На 04.12.2026 профиль AWG 3.1 соответствует настройкам [AmneziaVPN 5.1.1.10](https://github.com/amnezia-vpn/amnezia-client/releases/tag/5.1.1.10).
+В официальном PPA для Ubuntu 22.04 и 24.04 сборка tools соответствует тегу
+[`v3.1.20260812`](https://github.com/amnezia-vpn/amneziawg-tools/releases/tag/v3.1.20260812),
+а DKMS — [`v3.1.20261113-02`](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/tree/v3.1.20261113-02).
+При новой установке APT выбирает актуальные пакеты из PPA.
 Версия пакета `amneziawg` вида `1.0.20210914-...` не равна версии протокола.
 Обновление не устанавливает другие версии пакетов: оно проверяет возможности
 уже загруженного модуля и tools реальным `setconf` в отдельном network namespace.
@@ -68,7 +72,7 @@ Rollback восстанавливает только файлы своего и�
 явного тестирования совместимости. Старые state без AWG_PROTOCOL всегда считаются
 версией 2; repair не повышает версию неявно.
 
-Профиль основан на исходниках AmneziaVPN 5.0.3.0: S1–S4=12, H1–H4=1–4,
+Профиль сверен с константами AmneziaVPN 5.1.1.10: S1–S4=12, H1–H4=1–4,
 HeaderProtectionKey, padding 10–100, интервалы rekey/keepalive и RandomTrailers.
 MTU=1280 выбран по мобильному значению upstream. Cookie-защита от DoS сохранена
 (`DisableCookies=off`), в отличие от upstream preset с отключёнными ответами-cookie.
@@ -79,7 +83,7 @@ IPv4-интернет обслуживается NAT; IPv6 по-прежнему
 ## Источники / тесты
 
 - https://docs.amnezia.org/documentation/amnezia-wg/
-- https://github.com/amnezia-vpn/amnezia-client/blob/5.0.3.0/client/core/utils/constants/protocolConstants.h
+- https://github.com/amnezia-vpn/amnezia-client/blob/5.1.1.10/client/core/utils/constants/protocolConstants.h
 - https://github.com/amnezia-vpn/amnezia-client/blob/5.0.3.0/client/core/installers/awgInstaller.cpp
 - https://github.com/amnezia-vpn/amnezia-client/blob/5.0.3.0/client/core/models/protocols/awgProtocolConfig.cpp
 

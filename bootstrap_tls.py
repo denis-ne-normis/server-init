@@ -28,9 +28,9 @@ def check_resume(root=None, conf=None, database=None):
     database = Path('/etc/x-ui/x-ui.db') if database is None else Path(database)
     if root.is_symlink() or not root.is_dir():
         raise ValueError('missing bootstrap state directory')
-    for path in (root / 'state.json', root / 'secrets.env', conf, database):
+    for path in (root / 'state.json', root / 'secrets.env', conf):
         if not path.is_file() or path.is_symlink():
-            raise ValueError('resume requires intact saved state, AWG config and panel database')
+            raise ValueError('resume requires intact saved state and AWG config')
     bundle = json.loads((root / 'state.json').read_text())
     state = vpnctl.validate_state(vpnctl.load_env(root / 'secrets.env'))
     if bundle.get('schema') != 1 or bundle.get('settings') != state:
@@ -51,9 +51,14 @@ def check_resume(root=None, conf=None, database=None):
                     raise ValueError('saved bootstrap exports changed or incomplete; nothing changed')
         if expected_conf.read_bytes() != conf.read_bytes():
             raise ValueError('saved AWG configuration differs from state; nothing changed')
-    with contextlib.closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
-        if db.execute('SELECT COUNT(*) FROM inbounds').fetchone()[0]:
-            raise ValueError('panel already has an inbound; TLS bootstrap resume refused')
+    if vpnctl.vless_enabled(state):
+        if not database.is_file() or database.is_symlink():
+            raise ValueError('resume requires an intact panel database')
+        with contextlib.closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            if db.execute('SELECT COUNT(*) FROM inbounds').fetchone()[0]:
+                raise ValueError('panel already has an inbound; TLS bootstrap resume refused')
+    elif database.exists() or database.is_symlink():
+        raise ValueError('unexpected panel database for Amnezia-only bootstrap')
     if vpnctl.run(['awg', 'show', 'interfaces']).stdout.strip():
         raise ValueError('live AWG interface exists; TLS bootstrap resume refused')
     vpnctl.verify_awg(state, root=root, conf=conf)

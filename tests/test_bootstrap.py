@@ -18,6 +18,29 @@ PRIVATE, PUBLIC, HASH = [base64.urlsafe_b64encode(bytes([n]) * 32).decode().rstr
 MODERN = f'PrivateKey: {PRIVATE}\nPassword (PublicKey): {PUBLIC}\nHash32: {HASH}\n'
 
 
+class InstallSelectionTests(unittest.TestCase):
+    def test_enter_keeps_all_names_and_selects_only_awg(self):
+        with patch("builtins.input", side_effect=["", ""]):
+            result = provision.select_install({}, True)
+        self.assertEqual(result, "export ENABLE_VLESS=0 CLIENTS='denis vlad liza parents router svyat sveta ruslan'")
+
+    def test_interactive_retries_and_selects_both_with_two_clients(self):
+        with patch("builtins.input", side_effect=["invalid", "2", "254", "2"]):
+            result = provision.select_install({}, True)
+        self.assertEqual(result, "export ENABLE_VLESS=1 CLIENTS='denis vlad'")
+
+    def test_unattended_and_explicit_lists(self):
+        self.assertIn("ENABLE_VLESS=1", provision.select_install({}, False))
+        self.assertEqual(provision.select_install({"ENABLE_VLESS": "0", "CLIENTS": "phone home",
+                                                  "CLIENT_COUNT": "1"}, True),
+                         "export ENABLE_VLESS=0 CLIENTS='phone home'")
+        self.assertEqual(provision.client_names("253")[-1], "client253")
+        self.assertEqual(len(set(provision.client_names("253"))), 253)
+        for settings in ({"ENABLE_VLESS": "yes"}, {"CLIENTS": "a a"}, {"CLIENT_COUNT": "0"}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                provision.select_install(settings, False)
+
+
 class XrayOutputTests(unittest.TestCase):
     def test_old_spaced_labels(self):
         self.assertEqual(provision.parse_x25519(f'Private key: {PRIVATE}\nPublic key: {PUBLIC}'), (PRIVATE, PUBLIC))
