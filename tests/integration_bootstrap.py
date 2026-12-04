@@ -50,15 +50,12 @@ def download(url, dest):
     command(['curl', '-fLSs', '--connect-timeout', '15', '--max-time', '180', '--retry', '2', url, '-o', dest])
 
 
-def release(repo, tag, asset):
-    meta = TEMP / 'release.json'
-    download(f'https://api.github.com/repos/{repo}/releases/tags/{tag}', meta)
-    info = next(a for a in json.loads(meta.read_text())['assets'] if a['name'] == asset)
+def release(repo, tag, asset, sha256):
+    # Pin the release digest so CI does not need an anonymous GitHub API request.
     path = TEMP / asset
-    download(info['browser_download_url'], path)
-    digest = info.get('digest', '')
-    if not digest.startswith('sha256:') or hashlib.sha256(path.read_bytes()).hexdigest() != digest[7:]:
-        raise ValueError('release checksum mismatch or absent')
+    download(f'https://github.com/{repo}/releases/download/{tag}/{asset}', path)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != sha256:
+        raise ValueError(f'{asset} release checksum mismatch')
     return path
 
 
@@ -111,14 +108,16 @@ def main():
     note('PASS real AmneziaWG packages and running-kernel module')
     # Reset runner's Docker-created rules, never a persistent/user host firewall.
     command(['nft', 'flush', 'ruleset'])
-    xui = release('MHSanaei/3x-ui', 'v3.11.0', 'x-ui-linux-amd64.tar.gz')
+    xui = release('MHSanaei/3x-ui', 'v3.11.0', 'x-ui-linux-amd64.tar.gz',
+                  '0ddfa4702f595442e2962acd81addc768fdacaa4ff2672c971a0463dae744916')
     command(['tar', '-xzf', xui, '-C', '/usr/local'])
     command(['chmod', '+x', '/usr/local/x-ui/x-ui'])
     for p in Path('/usr/local/x-ui/bin').glob('xray-linux-*'):
         p.chmod(0o755)
     # Exercise the same explicitly pinned core as the new installer.
     import zipfile
-    xray_archive = release('XTLS/Xray-core', 'v26.11.9', 'Xray-linux-64.zip')
+    xray_archive = release('XTLS/Xray-core', 'v26.11.9', 'Xray-linux-64.zip',
+                           'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82')
     with zipfile.ZipFile(xray_archive) as archive:
         p.write_bytes(archive.read('xray'))
     p.chmod(0o755)
@@ -128,7 +127,8 @@ def main():
     # Use a real public egress IP as identity, but resolve it locally for Pebble HTTP-01.
     ip = command(['curl', '-fsS4', '--max-time', '20', 'https://api.ipify.org']).stdout.strip()
     command(['ip', 'addr', 'add', ip + '/32', 'dev', 'lo'])
-    pebble = release('letsencrypt/pebble', 'v2.10.1', 'pebble-linux-amd64.tar.gz')
+    pebble = release('letsencrypt/pebble', 'v2.10.1', 'pebble-linux-amd64.tar.gz',
+                     '4f2fcb5bca8c85c9cf73ad140fccfc0d2be40bd81ab99879c79b7b8a0b4f70ed')
     command(['tar', '-xzf', pebble, '-C', TEMP])
     binary = next(p for p in TEMP.rglob('pebble') if p.is_file())
     binary.chmod(0o700)
