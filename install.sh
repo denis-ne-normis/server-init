@@ -32,14 +32,17 @@ elif [[ -e "$WORKDIR/state.json" || -e "$WORKDIR/secrets.env" || -e /etc/amnezia
 fi
 [[ ! -d /etc/pve ]] || fail 'Do not run on a Proxmox host.'
 for service in docker podman kubelet nginx apache2; do
-  if systemctl is-active --quiet "$service"; then fail "Existing service $service: use a separate, clean VPN VM."; fi
+  if systemctl is-active --quiet "$service"; then fail "Работает $service. Для подготовки выделенного VPS посмотрите план: sudo python3 $HERE/prepare_host.py"; fi
 done
 # shellcheck source=/dev/null
 . /etc/os-release
 [[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" =~ ^(22\.04|24\.04)$ ]] || fail 'New installation currently supports Ubuntu 22.04/24.04 only; no Ubuntu PPA is injected into Debian.'
 [[ $(uname -m) == x86_64 ]] || fail 'New installation currently supports amd64 only.'
 [[ -n "${SSH_CONNECTION:-}" || "${APPLY_FIREWALL:-1}" == 0 ]] || fail 'Install over SSH, or explicitly set APPLY_FIREWALL=0 for an isolated test VM.'
-if command -v nft >/dev/null && [[ -n "$(nft list ruleset)" ]]; then fail 'Existing nftables rules detected. Do not overwrite another firewall.'; fi
+if command -v nft >/dev/null; then
+  rules=$(nft list ruleset) || fail 'Не удалось проверить nftables.'
+  [[ -z "$rules" ]] || fail "Есть правила nftables. Посмотрите план подготовки VPS: sudo python3 $HERE/prepare_host.py"
+fi
 [[ -e "$LOG" ]] || touch "$LOG"
 chmod 600 "$LOG"
 trap 'printf "ERROR: installation stopped at line %s. Log: %s. Existing identity state is retained; do not delete it to retry.\n" "$LINENO" "$LOG" >&2' ERR

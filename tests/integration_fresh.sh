@@ -6,13 +6,24 @@ umask 077
 cd "$(dirname "$0")/.."
 [[ $1 == 0 || $1 == 1 ]]
 export ENABLE_VLESS=$1
-systemctl stop docker.socket docker.service
-for service in nginx apache2; do
-  if systemctl is-active --quiet "$service"; then systemctl stop "$service"; fi
-done
 apt-get -qq update
-apt-get -qq install -y nftables
-nft flush ruleset
+apt-get -qq install -y nftables zbar-tools
+# Seed a real running container and volume without an external container registry.
+mapfile -t libs < <(ldd /bin/sleep | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}')
+tar -C / -ch bin/sleep "${libs[@]#/}" | docker import - cleanup-fixture >/dev/null
+docker run -d --name cleanup-probe -v cleanup-volume:/data cleanup-fixture /bin/sleep 600
+nft add table inet cleanup_fixture
+iptables-legacy -N CLEANUP_FIXTURE
+python3 prepare_host.py
+if printf '%s\n' cancel | python3 prepare_host.py --apply; then exit 1; fi
+[[ $(docker inspect -f '{{.State.Running}}' cleanup-probe) == true ]]
+nft list table inet cleanup_fixture
+hostname | python3 prepare_host.py --apply
+[[ ! -d /var/lib/docker && ! -d /var/lib/containerd ]]
+if systemctl is-active --quiet docker; then exit 1; fi
+[[ -z $(nft list ruleset) ]]
+if iptables-legacy -S CLEANUP_FIXTURE 2>/dev/null; then exit 1; fi
+echo "PASS cancelled preview preserves running container; confirmed cleanup removes storage and firewall rules"
 export PUBIP=127.0.0.1
 if [[ "$ENABLE_VLESS" == 1 ]]; then
   # The installer's SOCKS probe compares its real egress IP with the public endpoint.
@@ -28,6 +39,7 @@ fi
 [[ $(awg show awg0 peers | wc -l) == 3 ]]
 vpnctl repair
 vpnctl doctor --pre-firewall
+python3 tests/check_handoff.py
 python3 - <<'PY'
 import json
 from pathlib import Path
@@ -39,7 +51,7 @@ vless = vpnctl.vless_enabled(state)
 assert bool(list((vpnctl.ROOT / "dist").glob("*.vless"))) == vless
 assert bool(list((vpnctl.DATA / "current/dist").glob("*outbounds*"))) == vless
 assert ("VLESS" in Path("/root/vpn-handoff.md").read_text().upper()) == vless
-vpnctl.atomic("/run/awg-test.conf", stripped(vpnctl.ROOT / "awg/clients/denis.conf"))
+vpnctl.atomic("/run/awg-test.conf", stripped(Path("/run/downloaded.conf")))
 PY
 ip netns add awg-client
 ip link add awg-test type amneziawg
