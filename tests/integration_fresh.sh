@@ -8,6 +8,17 @@ cd "$(dirname "$0")/.."
 export ENABLE_VLESS=$1
 apt-get -qq update
 apt-get -qq install -y nftables zbar-tools
+if [[ ${2:-apt} == snap ]]; then
+  hostname | python3 prepare_host.py --apply
+  apt-get -qq install -y snapd
+  snap wait system seed.loaded
+  snap install docker
+  export PATH="/snap/bin:$PATH"
+  for _ in {1..30}; do
+    if docker info >/dev/null 2>&1; then break; fi
+    sleep 1
+  done
+fi
 # Seed a real running container and volume without an external container registry.
 mapfile -t libs < <(ldd /bin/sleep | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}')
 tar -C / -ch bin/sleep "${libs[@]#/}" | docker import - cleanup-fixture >/dev/null
@@ -19,7 +30,7 @@ if printf '%s\n' cancel | python3 prepare_host.py --apply; then exit 1; fi
 [[ $(docker inspect -f '{{.State.Running}}' cleanup-probe) == true ]]
 nft list table inet cleanup_fixture
 hostname | python3 prepare_host.py --apply
-[[ ! -d /var/lib/docker && ! -d /var/lib/containerd ]]
+[[ ! -d /var/lib/docker && ! -d /var/lib/containerd && ! -e /snap/docker/current ]]
 if systemctl is-active --quiet docker; then exit 1; fi
 [[ -z $(nft list ruleset) ]]
 if iptables-legacy -S CLEANUP_FIXTURE 2>/dev/null; then exit 1; fi

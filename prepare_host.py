@@ -114,6 +114,13 @@ def empty_legacy(text):
     return "\n".join(result) + "\n"
 
 
+def verify_containerd():
+    namespaces = set(run("ctr", "--address", "/run/containerd/containerd.sock", "namespaces", "ls", "-q").split())
+    foreign = namespaces - {"moby", "plugins.moby"}
+    if foreign:
+        raise ValueError("Обнаружено стороннее хранилище containerd: " + ", ".join(sorted(foreign)))
+
+
 def inventory():
     listing = run("dpkg-query", "-W", "-f=${Package} ${db:Status-Status}\\n")
     installed = {name for name, status in (row.split() for row in listing.splitlines())
@@ -124,16 +131,16 @@ def inventory():
     paths = [p for p in DATA + (CONTAINERD if engine else ()) if p.exists() or p.is_symlink()]
     if snap and engine and active("docker.service") and active("snap.docker.dockerd.service"):
         raise ValueError("Одновременно запущены Docker из APT и Snap. Разберите хранилища отдельно.")
-    if engine and CONTAINERD[0].is_dir() and any(CONTAINERD[0].iterdir()):
-        if not active("containerd.service"):
-            raise ValueError("Хранилище containerd заполнено, но служба остановлена. Запустите containerd для проверки namespaces.")
-        namespaces = set(run("ctr", "--address", "/run/containerd/containerd.sock", "namespaces", "ls", "-q").split())
-        if namespaces - {"moby", "plugins.moby"}:
-            raise ValueError("Обнаружено стороннее хранилище containerd: " + ", ".join(sorted(namespaces)))
+    if engine and active("containerd.service"):
+        verify_containerd()
     units = installed_units(("podman.socket", "docker.socket", "docker.service") + (("containerd.service",) if engine else ()))
     if active("docker.service") and not installed & DOCKER:
         raise ValueError("Активный Docker установлен вне APT/Snap. Проверьте его службу и пути вручную.")
     if snap:
+        snap_config = json.loads(run("snap", "get", "-d", "docker"))
+        snap_root = snap_config.get("data-root", "")
+        if snap_root and snap_root not in {str(SNAP_DATA / "common/var-lib-docker"), "$SNAP_COMMON/var-lib-docker"}:
+            raise ValueError(f"Нестандартное хранилище Docker Snap {snap_root}. Разберите этот каталог отдельно.")
         paths.append(SNAP_DATA)
     check_paths(paths, check_mounts=False)
     for config in (Path("/etc/docker/daemon.json"), SNAP_DATA / "current/config/daemon.json"):
@@ -142,7 +149,8 @@ def inventory():
             if root and Path(root) not in (DATA[0], SNAP_DATA / "common/var-lib-docker"):
                 raise ValueError(f"Нестандартный Docker data-root {root}. Разберите этот каталог отдельно.")
     clients = []
-    docker = ["docker", "--host", "unix:///var/run/docker.sock"]
+    binary = "/snap/bin/docker" if active("snap.docker.dockerd.service") else "docker"
+    docker = [binary, "--host", "unix:///var/run/docker.sock"]
     if active("docker.service") or active("snap.docker.dockerd.service"):
         root = run(*docker, "info", "--format", "{{.DockerRootDir}}").strip()
         if root not in (str(DATA[0]), str(SNAP_DATA / "common/var-lib-docker")):
@@ -189,19 +197,32 @@ def prepare(apply):
     print("Старые правила и политики локального файрвола будут сброшены. Слушающие порты могут стать доступны извне.")
     print("Данные томов будут потеряны. Сделайте снимок у провайдера, если они нужны. "
           "Для SSH через DNAT/VPN используйте консоль провайдера.")
+    inspect_stopped_runtime = CONTAINERD[0] in paths and any(CONTAINERD[0].iterdir()) and not active("containerd.service")
+    if inspect_stopped_runtime:
+        if "containerd.service" not in units:
+            raise ValueError("Заполненное хранилище containerd без штатной службы. Проверьте его отдельно.")
+        print("Для проверки принадлежности данных Docker будет кратковременно запущен containerd.")
     if not apply:
         print("Для выполнения: sudo python3 prepare_host.py --apply")
         return
     if input(f"Введите имя сервера {host} для удаления: ") != host:
         raise ValueError("Имя не совпало. Очистка отменена.")
+    check_host()
+    if inventory() != (packages, paths, snap, units, docker, containers):
+        raise ValueError("Состав Docker изменился после показа плана. Запустите подготовку повторно.")
+    if inspect_stopped_runtime:
+        run("systemctl", "start", "containerd.service")
+        try:
+            verify_containerd()
+        finally:
+            run("systemctl", "stop", "containerd.service")
     if nft is None:
         run("apt-get", "update")
-        run("apt-get", "install", "-y", "nftables")
-        nft = run("nft", "list", "ruleset")
+        run("apt-get", "--no-remove", "install", "-y", "nftables")
         managers = installed_units(MANAGERS)
     backup = Path(tempfile.mkdtemp(prefix="server-init-firewall-", dir="/root"))
-    (backup / "live.nft").write_text("flush ruleset\n" + nft)
-    for tool, rules in legacy.items():
+    (backup / "live.nft").write_text("flush ruleset\n" + run("nft", "list", "ruleset"))
+    for tool, rules in legacy_rules().items():
         (backup / (tool + ".rules")).write_text(rules)
     for path in SAVED_RULES:
         if path.exists():
