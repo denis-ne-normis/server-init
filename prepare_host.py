@@ -57,12 +57,15 @@ def check_host():
                  "/etc/kubernetes", "/var/lib/kubelet", "/var/lib/rancher/k3s"):
         if os.path.lexists(path):
             raise ValueError(f"Обнаружен {path}. Очистка предназначена для нового выделенного VPN-сервера.")
-    for service in ("kubelet", "k3s", "podman", "podman.socket", "snap.microk8s.daemon-kubelite"):
+    for service in ("kubelet", "k3s", "podman", "snap.microk8s.daemon-kubelite"):
         if active(service):
             raise ValueError(f"Работает {service}. Требуется отдельно разобрать эту установку.")
     for proc in Path("/proc").glob("[0-9]*/comm"):
         try:
-            if proc.read_text().strip() == "dockerd" and proc.stat().st_uid != 0:
+            name = proc.read_text().strip()
+            if name == "conmon":
+                raise ValueError("Обнаружены работающие контейнеры Podman/CRI-O. Требуется отдельное обслуживание.")
+            if name == "dockerd" and proc.stat().st_uid != 0:
                 raise ValueError("Обнаружен пользовательский (rootless) Docker. Автоматическая очистка остановлена.")
         except (FileNotFoundError, ProcessLookupError):
             pass
@@ -116,7 +119,7 @@ def inventory():
     installed = {name for name, status in (row.split() for row in listing.splitlines())
                  if status in {"installed", "config-files", "unpacked", "half-configured"}}
     snap = Path("/snap/docker/current").exists()
-    engine = bool(installed & DOCKER) or DATA[0].exists()
+    engine = bool(installed & {"docker.io", "docker-ce", "moby-engine"}) or DATA[0].exists()
     packages = sorted(installed & (DOCKER | (RUNTIME if engine else set())))
     paths = [p for p in DATA + (CONTAINERD if engine else ()) if p.exists() or p.is_symlink()]
     if snap and engine and active("docker.service") and active("snap.docker.dockerd.service"):
@@ -127,7 +130,7 @@ def inventory():
         namespaces = set(run("ctr", "--address", "/run/containerd/containerd.sock", "namespaces", "ls", "-q").split())
         if namespaces - {"moby", "plugins.moby"}:
             raise ValueError("Обнаружено стороннее хранилище containerd: " + ", ".join(sorted(namespaces)))
-    units = installed_units(("docker.socket", "docker.service") + (("containerd.service",) if engine else ()))
+    units = installed_units(("podman.socket", "docker.socket", "docker.service") + (("containerd.service",) if engine else ()))
     if active("docker.service") and not installed & DOCKER:
         raise ValueError("Активный Docker установлен вне APT/Snap. Проверьте его службу и пути вручную.")
     if snap:
@@ -214,6 +217,9 @@ def prepare(apply):
         run("systemctl", "disable", "--now", *units)
     if any(active(u) for u in units):
         raise ValueError("Контейнерный runtime продолжает работать.")
+    # Static/custom dockerd can survive stopping the packaged services.
+    if subprocess.run(["pgrep", "-x", "dockerd"], stdout=subprocess.DEVNULL).returncode == 0:
+        raise ValueError("Найден dockerd вне остановленных служб. Хранилище сохранено.")
     check_paths(paths)
     if snap:
         run("snap", "remove", "--purge", "docker")
