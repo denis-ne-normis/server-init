@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 [[ $1 == 0 || $1 == 1 ]]
 export ENABLE_VLESS=$1
 apt-get -qq update
-apt-get -qq install -y nftables zbar-tools
+apt-get -qq install -y nftables zbar-tools openssh-server
 if [[ ${2:-apt} == snap ]]; then
   hostname | python3 prepare_host.py --apply
   apt-get -qq install -y snapd
@@ -35,13 +35,43 @@ if systemctl is-active --quiet docker; then exit 1; fi
 [[ -z $(nft list ruleset) ]]
 if iptables-legacy -S CLEANUP_FIXTURE 2>/dev/null; then exit 1; fi
 echo "PASS cancelled preview preserves running container; confirmed cleanup removes storage and firewall rules"
-export PUBIP=127.0.0.1
+# Simulate another machine on a routed network. Exercise the real two-session SSH
+# firewall confirmation, then reach the advertised HTTPS URLs from this client.
+PUBIP=198.51.100.9
 if [[ "$ENABLE_VLESS" == 1 ]]; then
-  # The installer's SOCKS probe compares its real egress IP with the public endpoint.
   PUBIP=$(curl -4fsS --max-time 20 https://api.ipify.org)
-  ip addr add "$PUBIP/32" dev lo
 fi
-CLIENT_COUNT=3 ENABLE_LE=0 APPLY_FIREWALL=0 bash install.sh </dev/null
+ip addr add "$PUBIP/32" dev lo
+ip netns add outside
+ip link add test-host type veth peer name test-client
+ip link set test-client netns outside
+ip addr add 192.0.2.1/30 dev test-host
+ip link set test-host up
+ip -n outside addr add 192.0.2.2/30 dev test-client
+ip -n outside link set test-client up
+ip -n outside route add "$PUBIP/32" via 192.0.2.1
+sshdir=$(mktemp -d)
+ssh-keygen -q -t ed25519 -N '' -f "$sshdir/host"
+ssh-keygen -q -t ed25519 -N '' -f "$sshdir/client"
+cat > "$sshdir/sshd.conf" <<EOF
+ListenAddress 192.0.2.1
+Port 39222
+HostKey $sshdir/host
+PidFile $sshdir/sshd.pid
+AuthorizedKeysFile $sshdir/client.pub
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+EOF
+mkdir -p /run/sshd
+/usr/sbin/sshd -f "$sshdir/sshd.conf"
+printf '[192.0.2.1]:39222 %s\n' "$(cat "$sshdir/host.pub")" > "$sshdir/known_hosts"
+ssh_client=(ip netns exec outside ssh -F /dev/null -p 39222 -i "$sshdir/client" -o BatchMode=yes
+            -o "UserKnownHostsFile=$sshdir/known_hosts" -o StrictHostKeyChecking=yes root@192.0.2.1)
+printf -v remote 'cd %q && env CLIENT_COUNT=3 ENABLE_LE=0 ENABLE_VLESS=%q PUBIP=%q bash install.sh' "$PWD" "$ENABLE_VLESS" "$PUBIP"
+"${ssh_client[@]}" "$remote" </dev/null
+# Handoff contains private URLs. Never print it into the Actions log.
+"${ssh_client[@]}" 'vpnctl finish' >/dev/null
 if [[ "$ENABLE_VLESS" == 0 ]]; then
   [[ ! -e /etc/x-ui/x-ui.db && ! -e /usr/local/x-ui/x-ui ]]
 else
@@ -49,8 +79,8 @@ else
 fi
 [[ $(awg show awg0 peers | wc -l) == 3 ]]
 vpnctl repair
-vpnctl doctor --pre-firewall
-python3 tests/check_handoff.py
+vpnctl doctor
+ip netns exec outside python3 tests/check_handoff.py
 python3 - <<'PY'
 import json
 from pathlib import Path
