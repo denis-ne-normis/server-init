@@ -41,6 +41,30 @@ class InstallSelectionTests(unittest.TestCase):
                 provision.select_install(settings, False)
 
 
+class ClientAddressTests(unittest.TestCase):
+    def test_offsets_wrap_without_duplicates_and_keep_client_order(self):
+        names = provision.client_names("253")
+        env = {"ENABLE_VLESS": "0", "PUBIP": "203.0.113.10", "CLIENTS": " ".join(names)}
+        fake_key = base64.b64encode(bytes([4]) * 32).decode()
+        with patch.object(provision, "run", return_value=SimpleNamespace(stdout=fake_key)):
+            for offset in (0, 1, 252):
+                bundle = provision.new_state(dict(env, AWG_CLIENT_OFFSET=str(offset)))
+                clients = bundle["clients"]
+                self.assertEqual([client["name"] for client in clients], names)
+                octets = [int(client["ip"].split(".")[-1]) for client in clients]
+                self.assertEqual(sorted(octets), list(range(2, 255)))
+                self.assertEqual(octets[4], 2 + (4 + offset) % 253)
+
+    def test_default_offset_depends_on_server_and_avoids_legacy_order(self):
+        first = provision.client_address_offset({"PUBIP": "203.0.113.10"})
+        self.assertIn(first, range(1, 253))
+        self.assertEqual(first, provision.client_address_offset({"PUBIP": "203.0.113.10"}))
+        self.assertNotEqual(first, provision.client_address_offset({"PUBIP": "203.0.113.11"}))
+        for value in ("-1", "253", "xyz", ""):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                provision.client_address_offset({"AWG_CLIENT_OFFSET": value})
+
+
 class XrayOutputTests(unittest.TestCase):
     def test_old_spaced_labels(self):
         self.assertEqual(provision.parse_x25519(f'Private key: {PRIVATE}\nPublic key: {PUBLIC}'), (PRIVATE, PUBLIC))

@@ -7,6 +7,7 @@ operations. The complete identity state is saved before rendering live configs.
 import argparse
 import base64
 import contextlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -135,7 +136,18 @@ def select_install(env, interactive):
     return f"export ENABLE_VLESS={mode} CLIENTS={shlex.quote(' '.join(names))}"
 
 
+def client_address_offset(env):
+    # Usable client octets are .2 through .254. Keep zero for legacy ordering.
+    value = env.get("AWG_CLIENT_OFFSET")
+    if value is None:
+        return 1 + int(ipaddress.IPv4Address(env["PUBIP"])) % 252
+    if not re.fullmatch(r"[0-9]{1,3}", value) or int(value) > 252:
+        raise ValueError("AWG_CLIENT_OFFSET must be an integer from 0 to 252")
+    return int(value)
+
+
 def new_state(env, xray=None):
+    offset = client_address_offset(env)
     supplied = env.get("CLIENTS_JSON", "")
     if supplied:
         people = json.loads(supplied)
@@ -169,12 +181,13 @@ def new_state(env, xray=None):
     state["AWG_SRV_PRIV"] = run(["awg", "genkey"]).stdout.strip()
     server_public = run(["awg", "pubkey"], data=state["AWG_SRV_PRIV"] + "\n").stdout.strip()
     clients = []
-    for idx, person in enumerate(people, 2):
+    for idx, person in enumerate(people):
+        octet = 2 + (idx + offset) % 253
         private = run(["awg", "genkey"]).stdout.strip()
         clients.append({**person, "private": private,
                         "public": run(["awg", "pubkey"], data=private + "\n").stdout.strip(),
                         "psk": run(["awg", "genpsk"]).stdout.strip(),
-                        "ip": state["AWG_SUBNET"] + "." + str(idx)})
+                        "ip": state["AWG_SUBNET"] + "." + str(octet)})
     return {"schema": 1, "settings": state, "server_public": server_public, "clients": clients}
 
 

@@ -100,6 +100,7 @@ ip netns add awg-client
 ip link add awg-test type amneziawg
 awg setconf awg-test /run/awg-test.conf
 ip link set awg-test netns awg-client
-ip -n awg-client addr add 10.9.7.2/24 dev awg-test
+client_address=$(awk '$1 == "Address" {print $3; exit}' /run/downloaded.conf)
+ip -n awg-client addr add "${client_address%/*}/24" dev awg-test
 ip -n awg-client link set awg-test mtu 1280 up
 ip netns exec awg-client ping -c 3 -W 5 10.9.7.1
